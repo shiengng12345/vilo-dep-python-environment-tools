@@ -14,7 +14,7 @@ use std::{
 use crate::{cache::create_cache, executable::new_silent_command};
 
 const PYTHON_INFO_JSON_SEPARATOR: &str = "093385e9-59f7-4a16-a604-14bf206256fe";
-const PYTHON_INFO_CMD:&str = "import json, sys; print('093385e9-59f7-4a16-a604-14bf206256fe');print(json.dumps({'version': '.'.join(str(n) for n in sys.version_info), 'sys_prefix': sys.prefix, 'executable': sys.executable, 'is64_bit': sys.maxsize > 2**32}))";
+const PYTHON_INFO_CMD: &str = "import json, sys; print('093385e9-59f7-4a16-a604-14bf206256fe');print(json.dumps({'version': '.'.join(str(n) for n in sys.version_info), 'sys_prefix': sys.prefix, 'executable': sys.executable, 'is64_bit': sys.maxsize > 2**32}))";
 
 /// Maximum wall-clock time to wait for a spawned Python interpreter to print
 /// its info JSON before we give up and kill it. Stale cached paths on Windows
@@ -158,7 +158,27 @@ fn get_interpreter_details_with_timeout(
     let result = child.wait_with_output();
     match result {
         Ok(output) => {
-            let output = String::from_utf8(output.stdout).unwrap().trim().to_string();
+            if !output.status.success() {
+                error!(
+                    "Python Execution for {:?} failed with status {}: stdout {:?}, stderr {:?}",
+                    executable,
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return None;
+            }
+            let output = match String::from_utf8(output.stdout) {
+                Ok(output) => output,
+                Err(error) => {
+                    error!(
+                        "Python Execution for {:?} produced non-UTF-8 stdout: {}",
+                        executable, error
+                    );
+                    return None;
+                }
+            };
+            let output = output.trim();
             trace!(
                 "Executed Python {:?} in {:?} & produced an output {:?}",
                 executable,
@@ -182,9 +202,9 @@ fn get_interpreter_details_with_timeout(
                     })
                 } else {
                     error!(
-                            "Python Execution for {:?} produced an output {:?} that could not be parsed as JSON",
-                            executable, output,
-                        );
+                        "Python Execution for {:?} produced an output {:?} that could not be parsed as JSON",
+                        executable, output,
+                    );
                     None
                 }
             } else {
@@ -209,6 +229,76 @@ fn get_interpreter_details_with_timeout(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn probe_script(script: &str) -> std::io::Result<Option<ResolvedPythonEnv>> {
+        let directory = tempfile::tempdir()?;
+        let executable = directory.path().join("python");
+        std::fs::write(&executable, format!("#!/bin/sh\n{script}\n"))?;
+        let mut permissions = std::fs::metadata(&executable)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions)?;
+        let result = get_interpreter_details_with_timeout(&executable, Duration::from_secs(5));
+        directory.close()?;
+        Ok(result)
+    }
+
+    fn interpreter_info_script() -> String {
+        format!(
+            "printf '%s\\n' '{}' '{}'",
+            PYTHON_INFO_JSON_SEPARATOR,
+            r#"{"version":"3.12.0","sys_prefix":"/env/\u4e2d\u6587","executable":"/env/\u4e2d\u6587/bin/python","is64_bit":true}"#
+        )
+    }
+
+    #[test]
+    fn get_interpreter_details_rejects_non_utf8_stdout() -> std::io::Result<()> {
+        // A launcher can print CP936 diagnostics instead of running Python's -c command.
+        for status in [0, 1] {
+            let result = probe_script(&format!(
+                "printf '\\316\\304\\274\\376\\262\\273\\264\\346\\324\\332: -c\\r\\n'\nexit {status}"
+            ))?;
+            assert!(
+                result.is_none(),
+                "invalid UTF-8 must not resolve an interpreter"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn get_interpreter_details_rejects_failed_probe() -> std::io::Result<()> {
+        let result = probe_script(&format!(
+            "{}\nprintf '\\377' >&2\nexit 1",
+            interpreter_info_script()
+        ))?;
+        assert!(
+            result.is_none(),
+            "failed probes must not resolve even with valid JSON"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn get_interpreter_details_accepts_successful_probe() -> std::io::Result<()> {
+        let result = probe_script(&format!(
+            "printf 'startup banner\\n'\n{}\nprintf '\\377' >&2\nexit 0",
+            interpreter_info_script()
+        ))?;
+        assert_eq!(
+            result.as_ref().map(|env| env.version.as_str()),
+            Some("3.12.0")
+        );
+        assert_eq!(
+            result.as_ref().map(|env| env.prefix.as_path()),
+            Some(Path::new("/env/中文"))
+        );
+        assert_eq!(
+            result.as_ref().map(|env| env.executable.as_path()),
+            Some(Path::new("/env/中文/bin/python"))
+        );
+        assert_eq!(result.as_ref().map(|env| env.is64_bit), Some(true));
+        Ok(())
+    }
 
     /// Regression test for #463: a spawn that never exits must not block the
     /// resolve path indefinitely. We use a shell script that sleeps far longer

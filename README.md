@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Python environment tools for Visual Studio Code
 
 Performant Python environment tooling and support, such as locating all global Python installs and virtual environments.
